@@ -4,6 +4,7 @@
 import AppKit
 import SwiftUI
 import CoreGraphics
+import ColorSync
 import UniformTypeIdentifiers
 import PresenterKit
 
@@ -14,8 +15,10 @@ final class SlideWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    let model = PresentationModel()
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    let model = PresentationModel(
+        persistSettings: !CommandLine.arguments.contains("--snapshot")
+    )
 
     private var presenterWindow: NSWindow!
     private var audienceWindow: NSWindow!         // decorated, movable, minimizable
@@ -24,11 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var audiencePresenting = false        // is the cover window currently shown?
     private var gotoBuffer = ""
     private var pendingURL: URL?
-    private var audienceScreenChoice: CGDirectDisplayID?    // user override; nil = automatic
-    private var presenterScreenChoice: CGDirectDisplayID?   // user override; nil = automatic (built-in)
+    private let displaySettingsStore = DisplaySettingsStore()
+    private var displaySettings = DisplaySettings()
     private var audienceDisplayMenu: NSMenu?
     private var presenterDisplayMenu: NSMenu?
     private var openRecentMenu: NSMenu?
+    private var filmstripMenuItem: NSMenuItem?
+    private var notesModeMenuItems: [SplitMode: NSMenuItem] = [:]
     private var arrangeWork: DispatchWorkItem?      // coalesces screen-parameter bursts
     private lazy var docWatcher = DocumentWatcher { [weak self] in self?.reloadDocument() }
     private let wakeGuard = WakeGuard()             // holds the display awake while presenting
@@ -46,19 +51,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--thumbnail-diagnostics") {
+            runThumbnailDiagnostics()
+            return
+        }
         if CommandLine.arguments.contains("--snapshot") {
             runSnapshotMode()
             return
         }
 
         model.loadSettings()
+        displaySettings = displaySettingsStore.load()
         if UserDefaults.standard.object(forKey: "autoReload") != nil {
             docWatcher.isEnabled = UserDefaults.standard.bool(forKey: "autoReload")   // default on
         }
         setupMenu()
         setupWindows()
-        // Start windowed on one screen — don't auto-cover an external display.
-        // The user presents when ready (F / green zoom / Present menu).
+        // The persisted intent decides whether the audience cover is restored.
+        // If its explicitly selected display is absent, arrangeWindows keeps the
+        // audience windowed until that exact display (or its fallback identity)
+        // reconnects.
         audiencePresenting = false
         arrangeWindows()
         installKeyMonitor()
@@ -85,6 +97,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        arrangeWork?.cancel()
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        // Teardown is an actual-window concern only. Do not change or persist
+        // displaySettings.audienceFullscreen here: it is the user's next-launch
+        // intent, not a mirror of whether the cover is visible during shutdown.
+        coverWindow?.orderOut(nil)
+        wakeGuard.setPresenting(false)
+        audiencePresenting = false
+    }
 
     // MARK: Windows
 
@@ -150,11 +173,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     private func isBuiltin(_ s: NSScreen) -> Bool { CGDisplayIsBuiltin(displayID(s)) != 0 }
 
+    private func displayIdentity(_ s: NSScreen) -> DisplayIdentity {
+        let id = displayID(s)
+        let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue()
+        return DisplayIdentity(
+            uuid: uuid.map { CFUUIDCreateString(kCFAllocatorDefault, $0) as String },
+            name: s.localizedName,
+            pixelWidth: CGDisplayPixelsWide(id),
+            pixelHeight: CGDisplayPixelsHigh(id)
+        )
+    }
+
+    private func screen(matching preference: DisplayIdentity, among screens: [NSScreen]) -> NSScreen? {
+        let candidates = screens.map { (id: displayID($0), identity: displayIdentity($0)) }
+        guard let id = DisplayPreferenceResolver.preferredID(for: preference, among: candidates) else { return nil }
+        return screens.first { displayID($0) == id }
+    }
+
+    private func saveDisplaySettings() {
+        displaySettingsStore.save(displaySettings)
+    }
+
     /// Screen that should hold the presenter view. Honors a user override, else
     /// the built-in panel if there is one, else the current main screen.
     private func presenterScreen() -> NSScreen {
-        if let id = presenterScreenChoice,
-           let s = NSScreen.screens.first(where: { displayID($0) == id }) { return s }
+        if let preference = displaySettings.presenter,
+           let s = screen(matching: preference, among: NSScreen.screens) { return s }
         return NSScreen.screens.first(where: isBuiltin) ?? NSScreen.main ?? NSScreen.screens[0]
     }
 
@@ -164,7 +208,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func audienceScreen(excluding presenter: NSScreen) -> NSScreen? {
         let others = NSScreen.screens.filter { $0 != presenter }
         guard !others.isEmpty else { return nil }
-        if let id = audienceScreenChoice, let s = others.first(where: { displayID($0) == id }) { return s }
+        if let preference = displaySettings.audience {
+            return screen(matching: preference, among: others)
+        }
         let externals = others.filter { !isBuiltin($0) }
         let pool = externals.isEmpty ? others : externals
         return pool.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
@@ -173,11 +219,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The screen the cover should land on when presenting: an explicit audience
     /// choice, else wherever the user dragged the windowed audience (so the green
     /// button / F follow it), else the automatic external, else the only screen.
-    private func resolveAudienceScreen() -> NSScreen {
+    private func resolveAudienceScreen() -> NSScreen? {
         let pres = presenterScreen()
-        if let id = audienceScreenChoice,
-           let s = NSScreen.screens.first(where: { displayID($0) == id && $0 != pres }) { return s }
-        if audienceScreenChoice == nil, let s = audienceWindow.screen, s != pres { return s }
+        if let preference = displaySettings.audience {
+            return screen(matching: preference, among: NSScreen.screens.filter { $0 != pres })
+        }
+        if let s = audienceWindow.screen, s != pres { return s }
         if let s = audienceScreen(excluding: pres) { return s }
         return pres   // single display: the cover takes over the only screen
     }
@@ -203,8 +250,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         presenterWindow.setFrame(presScreen.visibleFrame, display: true)
         if activate { presenterWindow.makeKeyAndOrderFront(nil) } else { presenterWindow.orderFront(nil) }
 
-        if audiencePresenting {
-            showCover(on: resolveAudienceScreen(), activate: activate)
+        if displaySettings.audienceFullscreen, let target = resolveAudienceScreen() {
+            showCover(on: target, activate: activate)
         } else {
             hideCover()
             placeWindowedAudience(on: audienceScreen(excluding: presScreen), activate: activate)
@@ -246,16 +293,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Begin presenting full-screen. `screen` nil resolves automatically.
     private func presentAudience(on screen: NSScreen? = nil) {
-        showCover(on: screen ?? resolveAudienceScreen())
+        displaySettings.audienceFullscreen = true
+        saveDisplaySettings()
+        guard let target = screen ?? resolveAudienceScreen() else {
+            arrangeWindows()
+            return
+        }
+        showCover(on: target)
         rebuildDisplayMenus()
     }
 
     private func toggleAudienceFullscreen() {
-        if audiencePresenting {
+        displaySettings.audienceFullscreen.toggle()
+        saveDisplaySettings()
+        if !displaySettings.audienceFullscreen {
             hideCover()
             placeWindowedAudience(on: audienceScreen(excluding: presenterScreen()))
+        } else if let target = resolveAudienceScreen() {
+            showCover(on: target)
         } else {
-            presentAudience()
+            hideCover()
+            placeWindowedAudience(on: nil)
         }
         rebuildDisplayMenus()
     }
@@ -272,15 +330,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // stale computed choice.
         let actualScreen = audiencePresenting ? coverWindow.screen : audienceWindow.screen
         let current = actualScreen.map { displayID($0) }
-            ?? audienceScreenChoice
+            ?? displaySettings.audience.flatMap { screen(matching: $0, among: others).map(displayID) }
             ?? audienceScreen(excluding: pres).map { displayID($0) }
+        let targetID: CGDirectDisplayID
         if let cur = current, let i = ids.firstIndex(of: cur) {
-            audienceScreenChoice = ids[(i + 1) % ids.count]
+            targetID = ids[(i + 1) % ids.count]
         } else {
-            audienceScreenChoice = ids.first
+            targetID = ids[0]
         }
 
-        guard let target = others.first(where: { displayID($0) == audienceScreenChoice }) else { return }
+        guard let target = others.first(where: { displayID($0) == targetID }) else { return }
+        displaySettings.audience = displayIdentity(target)
+        saveDisplaySettings()
         if audiencePresenting {
             showCover(on: target)
         } else {
@@ -294,9 +355,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func swapDisplays() {
         let pres = presenterScreen()
         guard let aud = audienceScreen(excluding: pres) else { NSSound.beep(); return }
-        let presID = displayID(pres), audID = displayID(aud)
-        presenterScreenChoice = audID
-        audienceScreenChoice = presID
+        displaySettings.presenter = displayIdentity(aud)
+        displaySettings.audience = displayIdentity(pres)
+        saveDisplaySettings()
         arrangeWindows()
     }
 
@@ -479,6 +540,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // View
         let viewItem = NSMenuItem(); mainMenu.addItem(viewItem)
         let viewMenu = NSMenu(title: "View")
+        viewMenu.delegate = self
         for (i, p) in LayoutPreset.allCases.enumerated() {
             let it = NSMenuItem(title: "Layout: \(p.title)", action: #selector(setPreset(_:)), keyEquivalent: "\(i + 1)")
             it.target = self; it.representedObject = p.rawValue
@@ -486,11 +548,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         viewMenu.addItem(.separator())
         let notesAuto = NSMenuItem(title: "Notes: Auto-detect", action: #selector(setSplitAuto(_:)), keyEquivalent: "")
-        notesAuto.target = self; viewMenu.addItem(notesAuto)
+        notesAuto.target = self; notesAuto.state = model.splitMode == .auto ? .on : .off; viewMenu.addItem(notesAuto)
         let notesSplit = NSMenuItem(title: "Notes: Split (Beamer)", action: #selector(setSplitOn(_:)), keyEquivalent: "")
-        notesSplit.target = self; viewMenu.addItem(notesSplit)
+        notesSplit.target = self; notesSplit.state = model.splitMode == .splitRight ? .on : .off; viewMenu.addItem(notesSplit)
         let notesNone = NSMenuItem(title: "Notes: None", action: #selector(setSplitOff(_:)), keyEquivalent: "")
-        notesNone.target = self; viewMenu.addItem(notesNone)
+        notesNone.target = self; notesNone.state = model.splitMode == .single ? .on : .off; viewMenu.addItem(notesNone)
+        notesModeMenuItems = [.auto: notesAuto, .splitRight: notesSplit, .single: notesNone]
+        let filmstrip = NSMenuItem(title: "Show Slide Filmstrip",
+                                   action: #selector(toggleFilmstripAction(_:)), keyEquivalent: "")
+        filmstrip.target = self
+        filmstrip.state = model.showFilmstrip ? .on : .off
+        filmstripMenuItem = filmstrip
+        viewMenu.addItem(filmstrip)
         viewMenu.addItem(.separator())
         let overview = NSMenuItem(title: "Slide Overview", action: #selector(toggleOverview(_:)), keyEquivalent: "g")
         overview.keyEquivalentModifierMask = [.command]; overview.target = self
@@ -603,14 +672,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             adm.removeAllItems()
             let auto = NSMenuItem(title: "Automatic", action: #selector(chooseAudienceAuto(_:)), keyEquivalent: "")
             auto.target = self
-            auto.state = (audienceScreenChoice == nil) ? .on : .off
+            auto.state = (displaySettings.audience == nil) ? .on : .off
             adm.addItem(auto)
             for s in NSScreen.screens where s != presScreen {
                 let id = displayID(s)
                 let it = NSMenuItem(title: displayLabel(s), action: #selector(chooseAudienceDisplay(_:)), keyEquivalent: "")
                 it.target = self
                 it.tag = Int(id)
-                it.state = (audienceScreenChoice == nil ? (id == audChosen) : (id == audienceScreenChoice)) ? .on : .off
+                let chosen = displaySettings.audience.flatMap {
+                    screen(matching: $0, among: NSScreen.screens.filter { $0 != presScreen }).map(displayID)
+                }
+                it.state = (displaySettings.audience == nil ? (id == audChosen) : (id == chosen)) ? .on : .off
                 adm.addItem(it)
             }
             if adm.items.count == 1 {
@@ -626,7 +698,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             pdm.removeAllItems()
             let auto = NSMenuItem(title: "Automatic (built-in)", action: #selector(choosePresenterAuto(_:)), keyEquivalent: "")
             auto.target = self
-            auto.state = (presenterScreenChoice == nil) ? .on : .off
+            auto.state = (displaySettings.presenter == nil) ? .on : .off
             pdm.addItem(auto)
             let curPres = displayID(presScreen)
             for s in NSScreen.screens {
@@ -634,7 +706,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let it = NSMenuItem(title: displayLabel(s), action: #selector(choosePresenterDisplay(_:)), keyEquivalent: "")
                 it.target = self
                 it.tag = Int(id)
-                it.state = (presenterScreenChoice == nil ? (id == curPres) : (id == presenterScreenChoice)) ? .on : .off
+                let chosen = displaySettings.presenter.flatMap {
+                    screen(matching: $0, among: NSScreen.screens).map(displayID)
+                }
+                it.state = (displaySettings.presenter == nil ? (id == curPres) : (id == chosen)) ? .on : .off
                 pdm.addItem(it)
             }
         }
@@ -656,22 +731,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func setSplitOn(_ s: Any?)   { model.splitMode = .splitRight }
     @objc private func setSplitOff(_ s: Any?)  { model.splitMode = .single }
     @objc private func toggleOverview(_ s: Any?) { model.showOverview.toggle() }
+    @objc private func toggleFilmstripAction(_ s: Any?) { model.toggleFilmstrip() }
     @objc private func fullscreenAction(_ s: Any?) { toggleAudienceFullscreen() }
     @objc private func cycleAudienceAction(_ s: Any?) { cycleAudienceDisplay() }
-    @objc private func chooseAudienceAuto(_ s: Any?) { audienceScreenChoice = nil; arrangeWindows() }
-    @objc private func chooseAudienceDisplay(_ sender: NSMenuItem) {
-        audienceScreenChoice = CGDirectDisplayID(sender.tag)
-        if presenterScreenChoice == audienceScreenChoice { presenterScreenChoice = nil }
+    @objc private func chooseAudienceAuto(_ s: Any?) {
+        displaySettings.audience = nil
+        saveDisplaySettings()
         arrangeWindows()
     }
-    @objc private func choosePresenterAuto(_ s: Any?) { presenterScreenChoice = nil; arrangeWindows() }
+    @objc private func chooseAudienceDisplay(_ sender: NSMenuItem) {
+        guard let selected = NSScreen.screens.first(where: { displayID($0) == CGDirectDisplayID(sender.tag) }) else { return }
+        displaySettings.audience = displayIdentity(selected)
+        if selected == presenterScreen() { displaySettings.presenter = nil }
+        saveDisplaySettings()
+        arrangeWindows()
+    }
+    @objc private func choosePresenterAuto(_ s: Any?) {
+        displaySettings.presenter = nil
+        saveDisplaySettings()
+        arrangeWindows()
+    }
     @objc private func choosePresenterDisplay(_ sender: NSMenuItem) {
-        presenterScreenChoice = CGDirectDisplayID(sender.tag)
-        if audienceScreenChoice == presenterScreenChoice { audienceScreenChoice = nil }
+        guard let selected = NSScreen.screens.first(where: { displayID($0) == CGDirectDisplayID(sender.tag) }) else { return }
+        if let preference = displaySettings.audience,
+           screen(matching: preference, among: NSScreen.screens) == selected {
+            displaySettings.audience = nil
+        }
+        displaySettings.presenter = displayIdentity(selected)
+        saveDisplaySettings()
         arrangeWindows()
     }
     @objc private func swapAction(_ s: Any?) { swapDisplays() }
     @objc private func showShortcuts(_ s: Any?) { model.showHelp = true }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        filmstripMenuItem?.state = model.showFilmstrip ? .on : .off
+        for (mode, item) in notesModeMenuItems { item.state = model.splitMode == mode ? .on : .off }
+    }
 
     // MARK: Remote (iOS companion)
 
@@ -770,6 +866,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Snapshot mode (offscreen render for verification)
 
+    private func runThumbnailDiagnostics() {
+        guard let path = CommandLine.arguments.dropFirst().first(where: { $0.lowercased().hasSuffix(".pdf") }) else {
+            print("THUMBNAIL_DIAGNOSTICS FAIL missing PDF")
+            exit(2)
+        }
+        let renderer = FilmstripThumbnailRenderer()
+        let url = URL(fileURLWithPath: path)
+        renderer.configure(url: url, generation: 1, split: true)
+        renderer.request(index: 0, priority: .userInitiated) { _ in }
+        renderer.request(index: 0, priority: .userInitiated) { _ in }
+        renderer.request(index: 1, priority: .userInitiated) { _ in }
+        renderer.waitUntilIdle()
+        let first = renderer.diagnostics
+
+        renderer.resetDiagnostics()
+        renderer.request(index: 2, priority: .userInitiated) { _ in }
+        renderer.configure(url: url, generation: 2, split: false)
+        renderer.waitUntilIdle()
+        let stale = renderer.diagnostics
+
+        let priorityRenderer = FilmstripThumbnailRenderer()
+        priorityRenderer.configure(url: url, generation: 1, split: true)
+        priorityRenderer.prefetch(indices: [0, 1, 2])
+        priorityRenderer.request(index: 2, priority: .userInitiated) { _ in }
+        priorityRenderer.waitUntilIdle()
+        let priority = priorityRenderer.diagnostics
+
+        let ok = first.renderedPages == Set([0, 1])
+            && first.coalescedRequests >= 1
+            && first.cachedImages <= FilmstripThumbnailPolicy.cacheCountLimit
+            && stale.staleResults >= 1
+            && priority.renderedOrder.first == 2
+        print("THUMBNAIL_DIAGNOSTICS \(ok ? "PASS" : "FAIL") "
+              + "rendered=\(first.renderedPages.sorted()) coalesced=\(first.coalescedRequests) "
+              + "cached=\(first.cachedImages) stale=\(stale.staleResults) "
+              + "priorityOrder=\(priority.renderedOrder)")
+        exit(ok ? 0 : 3)
+    }
+
     private func runSnapshotMode() {
         let args = CommandLine.arguments
         let outDir = args.firstIndex(of: "--snapshot").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? "/tmp"
@@ -793,6 +928,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         writeSnapshot(AudienceView(model: model), size: CGSize(width: 1920, height: 1080),
                       to: "\(outDir)/audience.png")
+
+        if ProcessInfo.processInfo.environment["PRESENTER_MATRIX"] != nil {
+            let presenterSize = CGSize(width: 1512, height: 900)
+
+            model.preset = .notesRight
+            model.splitMode = .auto
+            model.showFilmstrip = false
+            writeSnapshot(PresenterView(model: model), size: presenterSize,
+                          to: "\(outDir)/notes-enabled.png")
+
+            model.splitMode = .single
+            writeSnapshot(PresenterView(model: model), size: presenterSize,
+                          to: "\(outDir)/notes-none.png")
+
+            model.splitMode = .auto
+            model.preset = .largeSlideFocus
+            writeSnapshot(PresenterView(model: model), size: presenterSize,
+                          to: "\(outDir)/large-slide-focus.png")
+
+            writeSnapshot(PresenterView(model: model), size: presenterSize,
+                          to: "\(outDir)/filmstrip-hidden.png")
+
+            model.showFilmstrip = true
+            model.filmstripThumbnailRenderer.prewarmSynchronously(
+                indices: Array(0..<min(8, model.pageCount))
+            )
+            for (name, fraction) in [("min", CGFloat(0.09)),
+                                     ("default", CGFloat(0.12)),
+                                     ("max", CGFloat(0.20))] {
+                model.updateFilmstripFraction(fraction)
+                writeSnapshot(PresenterView(model: model, filmstripSnapshotItemLimit: 8), size: presenterSize,
+                              to: "\(outDir)/filmstrip-\(name).png")
+            }
+
+            if let plainPath = ProcessInfo.processInfo.environment["PLAIN_PDF"] {
+                model.load(url: URL(fileURLWithPath: plainPath))
+                model.preset = .notesRight
+                model.splitMode = .auto
+                model.showFilmstrip = false
+                writeSnapshot(PresenterView(model: model), size: presenterSize,
+                              to: "\(outDir)/notes-auto-no-notes.png")
+            }
+            print("PRESENTER MATRIX snapshots written")
+        }
 
         if ProcessInfo.processInfo.environment["DEMO"] != nil {
             // Countdown: 20-min talk, 18:00 elapsed -> 2:00 left (amber).
