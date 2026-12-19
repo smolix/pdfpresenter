@@ -19,12 +19,13 @@ public enum SplitMode: String, Codable, Sendable { case auto, splitRight, single
 /// Presenter-view arrangements. Each lays out the same cards (current / next /
 /// notes / status) differently; cards always hug the slide's real aspect ratio.
 public enum LayoutPreset: String, Codable, CaseIterable, Sendable {
-    case notesRight, notesBottom, slideFocus
+    case notesRight, notesBottom, slideFocus, largeSlideFocus
     public var title: String {
         switch self {
         case .notesRight:  return "Notes Right"
         case .notesBottom: return "Notes Bottom"
         case .slideFocus:  return "Slide Focus"
+        case .largeSlideFocus: return "Large Slide Focus"
         }
     }
 }

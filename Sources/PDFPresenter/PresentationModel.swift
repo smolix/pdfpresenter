@@ -13,6 +13,13 @@ import PresenterKit
 @Observable
 final class PresentationModel {
 
+    @ObservationIgnored let filmstripThumbnailRenderer = FilmstripThumbnailRenderer()
+    @ObservationIgnored private let persistsPresenterSettings: Bool
+
+    init(persistSettings: Bool = true) {
+        persistsPresenterSettings = persistSettings
+    }
+
     // MARK: Document
     var document: PDFDocument?
     var documentURL: URL?
@@ -25,7 +32,15 @@ final class PresentationModel {
     var pageCount = 0
 
     // MARK: Modes
-    var splitMode: SplitMode = .auto
+    var splitMode: SplitMode = .auto {
+        didSet {
+            presenterLayoutSettings.notesMode = splitMode
+            if persistsPresenterSettings {
+                presenterLayoutSettingsStore.save(presenterLayoutSettings)
+            }
+            configureFilmstripRenderer()
+        }
+    }
     var blank: BlankMode = .none
     var showOverview = false
     var showHelp = false
@@ -43,7 +58,11 @@ final class PresentationModel {
     var accumulated: TimeInterval = 0
     var startedAt: Date? = nil
     var talkLength: TimeInterval = 0 {     // 0 = count up only; >0 = count down
-        didSet { UserDefaults.standard.set(talkLength, forKey: "talkLength") }
+        didSet {
+            if persistsPresenterSettings {
+                UserDefaults.standard.set(talkLength, forKey: "talkLength")
+            }
+        }
     }
 
     // MARK: Speaker notes (sidecar, for non-split decks)
@@ -51,10 +70,76 @@ final class PresentationModel {
 
     // MARK: Presenter layout
     var preset: LayoutPreset = .notesRight {
-        didSet { UserDefaults.standard.set(preset.rawValue, forKey: "presenterPreset") }
+        didSet {
+            if persistsPresenterSettings {
+                UserDefaults.standard.set(preset.rawValue, forKey: "presenterPreset")
+            }
+        }
+    }
+    @ObservationIgnored private let presenterLayoutSettingsStore = PresenterLayoutSettingsStore()
+    private var presenterLayoutSettings = PresenterLayoutSettings()
+
+    var presenterSplitRatio: CGFloat {
+        presenterLayoutSettings.ratio(for: preset)
     }
 
+    var showFilmstrip: Bool {
+        get { presenterLayoutSettings.showFilmstrip }
+        set {
+            presenterLayoutSettings.showFilmstrip = newValue
+            if persistsPresenterSettings {
+                presenterLayoutSettingsStore.save(presenterLayoutSettings)
+            }
+        }
+    }
+
+    var filmstripFraction: CGFloat { presenterLayoutSettings.filmstripFraction }
+
+    var showsNotesPanel: Bool {
+        shouldShowNotesPanel(
+            mode: splitMode,
+            detection: SplitDetection(detectedSplit: detectedSplit, pageIsWide: pageIsWide),
+            hasSidecarNotes: hasSidecarNotes,
+            preset: preset
+        )
+    }
+
+    /// Updates live layout state only. Persistence is deliberately separate so
+    /// a drag produces one UserDefaults write at completion, not one per frame.
+    func updatePresenterSplitRatio(_ ratio: CGFloat) {
+        presenterLayoutSettings.setRatio(ratio, for: preset)
+    }
+
+    func resetPresenterSplitRatio() {
+        presenterLayoutSettings.setRatio(PresenterLayoutRatio.defaultFraction, for: preset)
+    }
+
+    func savePresenterSplitRatio() {
+        if persistsPresenterSettings {
+            presenterLayoutSettingsStore.save(presenterLayoutSettings)
+        }
+    }
+
+    func updateFilmstripFraction(_ fraction: CGFloat) {
+        presenterLayoutSettings.filmstripFraction = fraction
+    }
+
+    func resetFilmstripFraction() {
+        presenterLayoutSettings.filmstripFraction = FilmstripRatio.defaultFraction
+    }
+
+    func savePresenterLayoutSettings() {
+        if persistsPresenterSettings {
+            presenterLayoutSettingsStore.save(presenterLayoutSettings)
+        }
+    }
+
+    func toggleFilmstrip() { showFilmstrip.toggle() }
+
     func loadSettings() {
+        guard persistsPresenterSettings else { return }
+        presenterLayoutSettings = presenterLayoutSettingsStore.load()
+        splitMode = presenterLayoutSettings.notesMode
         if let s = UserDefaults.standard.string(forKey: "presenterPreset"),
            let p = LayoutPreset(rawValue: s) { preset = p }
         let t = UserDefaults.standard.double(forKey: "talkLength")
@@ -137,6 +222,7 @@ final class PresentationModel {
         applySplitDetection(doc)
         loadAnnotations()
         loadNotesSidecar()
+        configureFilmstripRenderer()
     }
 
     /// Re-reads the current document from disk (e.g. after a LaTeX rebuild)
@@ -162,6 +248,7 @@ final class PresentationModel {
             currentIndex = min(max(0, oldIndex), pageCount - 1)
         }
         loadNotesSidecar()   // notes may have been edited alongside the deck
+        configureFilmstripRenderer()
         return true          // annotations (keyed by index) are kept as-is
     }
 
@@ -172,6 +259,11 @@ final class PresentationModel {
         let d = detectSplit(cropBoxAspect: b.height > 0 ? b.width / b.height : 0)
         detectedSplit = d.detectedSplit
         pageIsWide = d.pageIsWide
+    }
+
+    private func configureFilmstripRenderer() {
+        guard let url = documentURL else { return }
+        filmstripThumbnailRenderer.configure(url: url, generation: docToken, split: isSplit)
     }
 
     /// The slide half of a page, in 0-based cropBox-local points.

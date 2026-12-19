@@ -30,7 +30,12 @@ app that does one thing well.
   media** work on the audience screen (Beamer split decks use a fast bitmap crop).
 - **Speaker notes** from Beamer "notes on second screen" splits *or* a
   Markdown/text sidecar (see below).
-- **Rearrangeable layout presets**: Notes Right, Notes Bottom, Slide Focus.
+- **Resizable presenter layouts**: Notes Right, Notes Bottom, Slide Focus, and
+  Large Slide Focus, with remembered Current/Next split ratios.
+- **PowerPoint-style slide filmstrip** with lazy PDF thumbnails, click-to-jump,
+  automatic current-slide scrolling, and a remembered adjustable height.
+- **Persistent display routing** remembers the Presenter and Audience displays
+  plus the Audience full-screen intent, including display reconnection.
 - **Slide overview** grid — jump anywhere by click or by typing a number.
 - **Timer** with a wall clock and an optional **talk-length countdown** that
   turns amber, then red, as you run over.
@@ -96,12 +101,14 @@ swift run PDFPresenter /path/to/slides.pdf
 
 # Build a double-clickable app bundle:
 ./build.sh
-open PDFPresenter.app --args /path/to/slides.pdf
-# ...or just: open PDFPresenter.app   (then ⌘O)
+open PDFPresenter-DisplayMemory.app --args /path/to/slides.pdf
+# ...or just: open PDFPresenter-DisplayMemory.app   (then ⌘O)
 ```
 
-`build.sh` runs `swift build -c release` and assembles `PDFPresenter.app`. Build
-artifacts live outside the source tree; nothing to clean up in the repo.
+`build.sh` runs `swift build -c release`, assembles
+`PDFPresenter-DisplayMemory.app`, applies an ad-hoc signature to the complete
+bundle, and verifies it with `codesign`. It refuses output paths inside
+`/Applications`, so an installed copy is never overwritten accidentally.
 
 ## Two-display behavior
 
@@ -186,12 +193,19 @@ you're over.
 
 ## Layout presets
 
-Switch with the toolbar `⋯` menu, **View ▸ Layout** (⌘1/⌘2/⌘3), or by pressing
+Switch with the toolbar `⋯` menu, **View ▸ Layout** (⌘1…⌘4), or by pressing
 **E** to cycle:
 
 - **Notes Right** — big current slide, next + notes stacked on the right.
 - **Notes Bottom** — current + next on top, notes spanning the bottom.
 - **Slide Focus** — a dominant current slide with small next/notes cards below.
+- **Large Slide Focus** — a maximized top-left current slide with the next slide
+  aligned at the lower right and no Notes panel.
+
+The Current/Next divider can be dragged left/right (or up/down in Slide Focus)
+and double-clicked to reset. The filmstrip separator can be dragged vertically
+and double-clicked to restore its default height. Ratios are stored per layout.
+Choose **View ▸ Show Slide Filmstrip** to reclaim or restore the filmstrip area.
 
 Cards always hug the slide's real aspect ratio, so there's no letterboxing.
 
